@@ -619,11 +619,7 @@ InitConfig()
 	config->addOption("SDL.winFullScreenBorder", 0);
 	#endif
 
-	QString userName = qgetenv("USER");
-    	if (userName.isEmpty())
-	{
-        	userName = qgetenv("USERNAME");
-	}
+	const QString userName = "Player";
 
 	// network play options - netplay is broken
 	config->addOption("server", "SDL.NetworkIsServer", 0);
@@ -632,6 +628,7 @@ InitConfig()
 	config->addOption('w', "pass", "SDL.NetworkPassword", "");
 	config->addOption('k', "netkey", "SDL.NetworkGameKey", "");
 	config->addOption("port", "SDL.NetworkPort", NetPlayServer::DefaultPort);
+    config->addOption("SDL.PrivateRoomHostIP", "");
 	config->addOption("players", "SDL.NetworkPlayers", 1);
 	config->addOption("SDL.NetPlayHostAllowClientRomLoadReq", 0);
 	config->addOption("SDL.NetPlayHostAllowClientStateLoadReq", 0);

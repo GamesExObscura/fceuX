@@ -274,6 +274,7 @@ class  consoleWin_t : public QMainWindow
 		QAction *netPlayHostAct;
 		QAction *netPlayJoinAct;
 		QAction *netPlayDiscAct;
+        QAction *netPlayStartAct = nullptr;
 		QAction *netPlayHostStatAct;
 		QAction *netPlayClientStatAct;
 		//QAction *aviHudAct;

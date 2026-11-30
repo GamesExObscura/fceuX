@@ -1873,7 +1873,7 @@ void consoleWin_t::createMainMenu(void)
 	connect( netPlayMenu, SIGNAL(aboutToHide(void)), this, SLOT(mainMenuClose(void)) );
 
 	// NetPlay -> Host
-	act = new QAction(tr("&Host"), this);
+	act = new QAction(tr("&Host Private Room"), this);
 	//act->setShortcut( QKeySequence(tr("Shift+F7")));
 	act->setStatusTip(tr("Host Game Window"));
 	connect(act, SIGNAL(triggered()), this, SLOT(openNetPlayHostWindow(void)) );
@@ -1882,7 +1882,7 @@ void consoleWin_t::createMainMenu(void)
 	netPlayMenu->addAction(act);
 
 	// NetPlay -> Join
-	act = new QAction(tr("&Join"), this);
+	act = new QAction(tr("&Join Private Room"), this);
 	//act->setShortcut( QKeySequence(tr("Shift+F7")));
 	act->setStatusTip(tr("Join Game Window"));
 	connect(act, SIGNAL(triggered()), this, SLOT(openNetPlayJoinWindow(void)) );
@@ -1917,8 +1917,14 @@ void consoleWin_t::createMainMenu(void)
 	act->setEnabled(false);
 	netPlayMenu->addAction(act);
 
+    netPlayStartAct = new QAction(tr("Start Game"), this);
+    netPlayStartAct->setEnabled(false);
+    connect(netPlayStartAct, &QAction::triggered, this, [] {
+        if (auto* server = NetPlayServer::GetInstance()) server->startGame();
+    });
+    netPlayMenu->addAction(netPlayStartAct);
 	// NetPlay -> End Game / Disconnect
-	act = new QAction(tr("&Disconnect/End Game"), this);
+	act = new QAction(tr("&Close Room / Leave Room"), this);
 	//act->setShortcut( QKeySequence(tr("Shift+F7")));
 	act->setStatusTip(tr("Disconnect Netplay Game"));
 	connect(act, SIGNAL(triggered()), this, SLOT(closeNetPlaySession(void)) );
@@ -2661,6 +2667,7 @@ void consoleWin_t::toggleUseBgPaletteForVideo(bool checked)
 //---------------------------------------------------------------------------
 void consoleWin_t::closeApp(void)
 {
+    NetPlayCloseSession(); // Release sockets while the event loop and emulation worker are alive.
 	nes_shm->runEmulator = 0;
 
 	gameTimer->stop();
@@ -5150,6 +5157,10 @@ void consoleWin_t::updatePeriodic(void)
 void consoleWin_t::onNetPlayChange(void)
 {
 	const bool netPlayactv = NetPlayActive();
+    if (netPlayStartAct) {
+        auto* server = NetPlayServer::GetInstance();
+        netPlayStartAct->setEnabled(server && server->canStartGame());
+    }
 
 	netPlayHostAct->setEnabled( !netPlayactv );
 	netPlayJoinAct->setEnabled( !netPlayactv );

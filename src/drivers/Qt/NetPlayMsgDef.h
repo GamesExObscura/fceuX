@@ -28,6 +28,7 @@ enum netPlayMsgType
 	NETPLAY_INFO_MSG = 50,
 	NETPLAY_ERROR_MSG,
 	NETPLAY_CHAT_MSG,
+    NETPLAY_ROOM_STATUS = 90,
 	NETPLAY_PING_REQ = 100,
 	NETPLAY_PING_RESP,
 };
@@ -102,6 +103,7 @@ struct netPlayAuthResp
 	char playerId;
 	char userName[64];
 	char pswd[72];
+	uint32_t romCrc32 = 0;
 
 	netPlayAuthResp(void)
 		: hdr(NETPLAY_AUTH_RESP, sizeof(netPlayAuthResp)),
@@ -117,6 +119,7 @@ struct netPlayAuthResp
 		appVersionMajor = netPlayByteSwap(appVersionMajor);
 		appVersionMinor = netPlayByteSwap(appVersionMinor);
 		appVersionPatch = netPlayByteSwap(appVersionPatch);
+		romCrc32 = netPlayByteSwap(romCrc32);
 	}
 
 	void toNetworkByteOrder()
@@ -125,6 +128,7 @@ struct netPlayAuthResp
 		appVersionMajor = netPlayByteSwap(appVersionMajor);
 		appVersionMinor = netPlayByteSwap(appVersionMinor);
 		appVersionPatch = netPlayByteSwap(appVersionPatch);
+		romCrc32 = netPlayByteSwap(romCrc32);
 	}
 };
 
@@ -432,6 +436,7 @@ struct netPlayClientState
 
 	static constexpr uint32_t  PauseFlag  = 0x0001;
 	static constexpr uint32_t  DesyncFlag = 0x0002;
+    static constexpr uint32_t GameLoadedFlag = 0x0004;
 
 	netPlayClientState(void)
 		: hdr(NETPLAY_CLIENT_STATE, sizeof(netPlayClientState)), flags(0),
@@ -463,6 +468,21 @@ struct netPlayClientState
 		ramChkSum = netPlayByteSwap(ramChkSum);
 		romCrc32  = netPlayByteSwap(romCrc32);
 	}
+};
+
+struct netPlayRoomStatus
+{
+    netPlayMsgHdr hdr{NETPLAY_ROOM_STATUS, sizeof(netPlayRoomStatus)};
+    static constexpr uint32_t HostGameLoaded = 1;
+    static constexpr uint32_t Playing = 2;
+    uint32_t flags = 0;
+    uint32_t hostRomCrc32 = 0;
+    void toHostByteOrder() {
+        hdr.toHostByteOrder();
+        flags = netPlayByteSwap(flags);
+        hostRomCrc32 = netPlayByteSwap(hostRomCrc32);
+    }
+    void toNetworkByteOrder() { toHostByteOrder(); }
 };
 
 struct netPlayPingReq

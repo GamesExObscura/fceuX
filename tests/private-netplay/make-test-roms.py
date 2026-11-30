@@ -1,0 +1,50 @@
+from pathlib import Path
+root = Path(__file__).parent / 'test-roms'
+root.mkdir(exist_ok=True)
+
+class Code:
+    def __init__(self, origin=0x8000): self.origin=origin; self.data=bytearray(); self.labels={}; self.fix=[]
+    def emit(self,*values): self.data.extend(values)
+    def label(self,name): self.labels[name]=self.origin+len(self.data)
+    def branch(self,opcode,name): self.emit(opcode,0); self.fix.append((len(self.data)-1,name,1))
+    def jump(self,opcode,name): self.emit(opcode,0,0); self.fix.append((len(self.data)-2,name,2))
+    def finish(self):
+        for at,name,size in self.fix:
+            address=self.labels[name]
+            if size==1:
+                delta=address-(self.origin+at+1)
+                assert -128<=delta<=127
+                self.data[at]=delta&255
+            else: self.data[at:at+2]=address.to_bytes(2,'little')
+        return self.data
+
+# NES: poll both joypads every vblank, store their values and frame count in
+# RAM, and color the backdrop from the inputs. No external game assets.
+c=Code(); c.emit(0x78,0xd8,0xa2,0xff,0x9a,0xe8,0x8e,0x00,0x20,0x8e,0x01,0x20,0xa9,0)
+c.label('clear');c.emit(0x95,0,0xe8);c.branch(0xd0,'clear')
+c.label('wait');c.emit(0x2c,2,0x20);c.branch(0x10,'wait')
+c.emit(0xa9,1,0x8d,0x16,0x40,0xa9,0,0x8d,0x16,0x40,0xa2,8)
+c.label('pads');c.emit(0xad,0x16,0x40,0x4a,0x26,0,0xad,0x17,0x40,0x4a,0x26,1,0xca);c.branch(0xd0,'pads')
+c.emit(0xe6,2,0xa9,0x3f,0x8d,6,0x20,0xa9,0,0x8d,6,0x20,0xa5,0,0x45,1,0x29,0x3f,0x8d,7,0x20)
+c.label('end');c.emit(0x2c,2,0x20);c.branch(0x30,'end');c.jump(0x4c,'wait')
+rom=bytearray([0xea])*16384; code=c.finish();rom[:len(code)]=code
+rom[-6:]=bytes([0,0x80,0,0x80,0,0x80])
+(root/'netplay-inputs.nes').write_bytes(b'NES\x1a'+bytes([1,1])+bytes(10)+rom+bytes(8192))
+
+# SNES LoROM: automatic joypad reads for both ports, a frame counter in WRAM,
+# and a visible backdrop driven by Player 1. Tests both input paths.
+c=Code();c.emit(0x78,0x18,0xfb,0xc2,0x38,0xa2,0xff,0x1f,0x9a,0xe2,0x20)
+c.emit(0xa9,0x80,0x8d,0,0x21,0xa9,1,0x8d,0,0x42)
+c.label('wait');c.emit(0xad,0x12,0x42);c.branch(0x10,'wait')
+c.label('busy');c.emit(0xad,0x12,0x42,0x29,1);c.branch(0xd0,'busy')
+c.emit(0xc2,0x20,0xad,0x18,0x42,0x85,0,0xad,0x1a,0x42,0x85,2,0xe6,4,0xe2,0x20)
+c.emit(0xa9,0,0x8d,0x21,0x21,0xa5,0,0x8d,0x22,0x21,0xa5,1,0x29,0x7f,0x8d,0x22,0x21,0xa9,0x0f,0x8d,0,0x21)
+c.label('end');c.emit(0xad,0x12,0x42);c.branch(0x30,'end');c.jump(0x4c,'wait')
+rom=bytearray([0xea])*32768;code=c.finish();rom[:len(code)]=code
+rom[0x7fc0:0x7fd5]=b'PRIVATE NETPLAY TEST  '
+rom[0x7fd5:0x7fdc]=bytes([0x20,0,5,0,1,0,0])
+rom[0x7fdc:0x7fe0]=bytes([0xff,0xff,0,0])
+for address in [0x7fe4,0x7fe6,0x7fe8,0x7fea,0x7fee,0x7ff4,0x7ff8,0x7ffa,0x7ffc,0x7ffe]: rom[address:address+2]=bytes([0,0x80])
+(root/'netplay-inputs.sfc').write_bytes(rom)
+different=bytearray(rom);different[0x7fc0]=ord('X');(root/'different.sfc').write_bytes(different)
+print('Created original NES and SNES controller test ROMs:',root)

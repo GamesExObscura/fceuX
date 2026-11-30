@@ -321,7 +321,7 @@ int LoadGame(const char *path, bool silent, bool netPlayRequested)
 	// However, clients can request that a host load their ROM for all players.
 	auto* netPlayClient = NetPlayClient::GetInstance();
 
-	if (!netPlayRequested && (netPlayClient != nullptr))
+	if (!netPlayRequested && netPlayClient && netPlayClient->gameRunning())
 	{
 		netPlayClient->requestRomLoad( path );
 		return 0;

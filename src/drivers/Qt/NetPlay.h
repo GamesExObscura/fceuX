@@ -33,6 +33,8 @@
 #include <QTcpServer>
 
 #include "utils/mutex.h"
+#include <memory>
+#include "PrivateChannel.h"
 
 class NetPlayClient;
 
@@ -84,6 +86,10 @@ class NetPlayServer : public QTcpServer
 		int closeAllConnections(void);
 
 		void update(void);
+        bool gameRunning() const { return gameStarted; }
+        bool canStartGame() const;
+        bool startGame();
+        void sendRoomStatus();
 
 		size_t inputAvailable(void)
 		{
@@ -177,6 +183,8 @@ class NetPlayServer : public QTcpServer
 		bool     allowClientRomLoadReq = false;
 		bool     allowClientStateLoadReq = false;
 		bool     debugMode = false;
+        bool gameStarted = false;
+        bool hostGameLoaded = false;
 
 	public:
 	signals:
@@ -289,6 +297,7 @@ class NetPlayClient : public QObject
 		unsigned long long getMaxPingDelay(){ return pingDelayMax; };
 		void setDebugLog(QFile* file){ debugLog = file; };
 
+		qint64 sendData(const char* data, qint64 size) { return channel ? channel->write(data, size) : -1; }
 		QString userName;
 		QString password;
 		int     role = -1;
@@ -298,6 +307,11 @@ class NetPlayClient : public QObject
 		unsigned int  totalDesyncCount = 0;
 		bool    syncOk = false;
 		bool    romMatch = false;
+        // Authentication stays in state; cartridge changes only affect gameplay.
+        bool gameplayActive = false;
+        bool gameLoaded = false;
+        uint32_t loadedRomCrc32 = 0;
+        bool gameRunning() const { return state > 0 && gameplayActive; }
 		unsigned int currentFrame = 0;
 		unsigned int readyFrame = 0;
 		unsigned int catchUpThreshold = 10;
@@ -327,6 +341,7 @@ class NetPlayClient : public QObject
 		static NetPlayClient *instance;
 
 		QTcpSocket *sock = nullptr;
+		std::unique_ptr<PrivateChannel> channel;
 		int     recvMsgId = 0;
 		int     recvMsgSize = 0;
 		int     recvMsgBytesLeft = 0;
@@ -500,6 +515,7 @@ protected:
 	QPushButton *dropPlayerButton;
 	QPushButton *resyncPlayerButton;
 	QPushButton *resyncAllButton;
+    QPushButton *startGameButton = nullptr;
 	QTimer   *periodicTimer;
 	static NetPlayHostStatusDialog* instance;
 

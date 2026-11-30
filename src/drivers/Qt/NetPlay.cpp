@@ -19,6 +19,8 @@
  */
 
 #include <QDir>
+#include <QTimer>
+#include <QNetworkInterface>
 #include <QFileInfo>
 #include <QMessageBox>
 #include <QTemporaryFile>
@@ -40,8 +42,17 @@
 #include "Qt/ConsoleWindow.h"
 #include "Qt/ConsoleUtilities.h"
 #include "Qt/NetPlayMsgDef.h"
+#include "Qt/PrivateProtocol.h"
 
 //-----------------------------------------------------------------------------
+static void privateRoomError(const QString& message) {
+  
+  FCEU_DispMessage("%s", 0, message.toUtf8().constData());
+  {
+    auto* box = new QMessageBox(QMessageBox::Warning, "Private Room Error", message, QMessageBox::Ok, consoleWindow);
+    box->setAttribute(Qt::WA_DeleteOnClose); box->show();
+  }
+}
 //--- NetPlay State Monitoring Metrics
 //-----------------------------------------------------------------------------
 static uint32_t opsCrc32 = 0;
@@ -192,6 +203,7 @@ NetPlayServer::NetPlayServer(QObject *parent)
 	if (currCartInfo != nullptr)
 	{
 		romCrc32 = currCartInfo->CRC32;
+        hostGameLoaded = GameInfo != nullptr;
 	}
 	FCEU_WRAPPER_UNLOCK();
 }
@@ -332,80 +344,16 @@ int NetPlayServer::sendMsg( NetPlayClient *client, const void *msg, size_t msgSi
 
 	netByteOrderConvertFunc();
 
-	sock->write( static_cast<const char *>(msg), msgSize );
+	client->sendData( static_cast<const char *>(msg), msgSize );
 
 	return 0;
 }
 //-----------------------------------------------------------------------------
 int NetPlayServer::sendRomLoadReq( NetPlayClient *client )
 {
-	constexpr size_t BufferSize = 32 * 1024;
-	char buf[BufferSize];
-	size_t bytesRead;
-	long fileSize = 0;
-	int userCancel = 0;
-	int archiveIndex = -1;
-	netPlayLoadRomReq msg;
-	const char* romextensions[] = { "nes", "fds", "nsf", 0 };
-
-	const char *filepath = nullptr;
-
-	if ( GameInfo == nullptr)
-	{
-		return -1;
-	}
-
-	//printf("filename: '%s' \n", GameInfo->filename );
-	//printf("archiveFilename: '%s' \n", GameInfo->archiveFilename );
-
-	if (GameInfo->archiveFilename)
-	{
-		filepath = GameInfo->archiveFilename;
-	}
-	else
-	{
-		filepath = GameInfo->filename;
-	}
-	archiveIndex = GameInfo->archiveIndex;
-
-	if (archiveIndex >= 0)
-	{
-		msg.archiveIndex = archiveIndex;
-	}
-
-	if (filepath == nullptr)
-	{
-		return -1;
-	}
-	printf("Prep ROM Load Request: %s \n", filepath );
-
-	FCEUFILE* fp = FCEU_fopen( filepath, nullptr, "rb", 0, archiveIndex, romextensions, &userCancel);
-
-	if (fp == nullptr)
-	{
-		return -1;
-	}
-	fileSize = fp->size;
-
-	QFileInfo fileInfo(GameInfo->filename);
-
-	msg.hdr.msgSize += fileSize;
-	msg.fileSize     = fileSize;
-	Strlcpy( msg.fileName, fileInfo.fileName().toLocal8Bit().constData(), sizeof(msg.fileName) );
-
-	printf("Sending ROM Load Request: %s  %lu\n", filepath, fileSize );
-
-	sendMsg( client, &msg, sizeof(netPlayLoadRomReq), [&msg]{ msg.toNetworkByteOrder(); } );
-
-	while ( (bytesRead = FCEU_fread( buf, 1, sizeof(buf), fp )) > 0 )
-	{
-		sendMsg( client, buf, bytesRead );
-	}
-	client->flushData();
-
-	FCEU_fclose(fp);
-
-	return 0;
+  // Private rooms exchange state and inputs, never game files.
+  
+  return -1;
 }
 //-----------------------------------------------------------------------------
 struct NetPlayServerCheatQuery
@@ -439,6 +387,7 @@ static int serverActiveCheatListCB(const char *name, uint32 a, uint8 v, int c, i
 //-----------------------------------------------------------------------------
 int NetPlayServer::sendStateSyncReq( NetPlayClient *client )
 {
+    if (!gameStarted || !client || !client->gameRunning() || !client->romMatch) return 0;
 	EMUFILE_MEMORY em;
 	int numCtrlFrames = 0, numCheats = 0, compressionLevel = 1;
 	static constexpr size_t maxBytesPerWrite = 32 * 1024;
@@ -525,6 +474,7 @@ int NetPlayServer::sendStateSyncReq( NetPlayClient *client )
 //-----------------------------------------------------------------------------
 int NetPlayServer::sendPause( NetPlayClient *client )
 {
+    if (!gameStarted || !client || !client->gameRunning() || !client->romMatch) return 0;
 	netPlayMsgHdr msg(NETPLAY_CLIENT_PAUSE_REQ);
 
 	sendMsg( client, &msg, sizeof(netPlayMsgHdr), [&msg]{ msg.toNetworkByteOrder(); } );
@@ -534,6 +484,7 @@ int NetPlayServer::sendPause( NetPlayClient *client )
 //-----------------------------------------------------------------------------
 int NetPlayServer::sendUnpause( NetPlayClient *client )
 {
+    if (!gameStarted || !client || !client->gameRunning() || !client->romMatch) return 0;
 	netPlayMsgHdr msg(NETPLAY_CLIENT_UNPAUSE_REQ);
 
 	sendMsg( client, &msg, sizeof(netPlayMsgHdr), [&msg]{ msg.toNetworkByteOrder(); } );
@@ -613,51 +564,38 @@ void NetPlayServer::releaseRole(NetPlayClient* client)
 //-----------------------------------------------------------------------------
 void NetPlayServer::onRomLoad()
 {
-	//printf("New ROM Loaded!\n");
-	FCEU_WRAPPER_LOCK();
-
-	if (currCartInfo != nullptr)
-	{
-		romCrc32 = currCartInfo->CRC32;
-	}
-
-	opsCrc32 = 0;
-	netPlayFrameData.reset();
-
-	inputClear();
-	inputFrameCount = static_cast<uint32_t>(currFrameCounter);
-
-	sendPauseAll();
-
-	// New ROM has been loaded by server, signal clients to load and sync
-	for (auto& client : clientList )
-	{
-		sendRomLoadReq( client );
-		sendStateSyncReq( client );
-	}
-	FCEU_WRAPPER_UNLOCK();
+    FCEU_WRAPPER_LOCK();
+    hostGameLoaded = GameInfo && currCartInfo;
+    romCrc32 = hostGameLoaded ? currCartInfo->CRC32 : 0;
+    gameStarted = false;
+    opsCrc32 = 0;
+    netPlayFrameData.reset();
+    inputClear();
+    inputFrameCount = static_cast<uint32_t>(currFrameCounter);
+    for (auto* peer : clientList) {
+        peer->gameplayActive = false;
+        peer->romMatch = false;
+    }
+    FCEU_WRAPPER_UNLOCK();
+    sendRoomStatus();
 }
 //-----------------------------------------------------------------------------
 void NetPlayServer::onRomUnload()
 {
-	//printf("ROM UnLoaded!\n");
-	netPlayMsgHdr unloadMsg(NETPLAY_UNLOAD_ROM_REQ);
-
-	romCrc32 = 0;
-
-	unloadMsg.toNetworkByteOrder();
-
-	sendPauseAll();
-
-	// New ROM has been loaded by server, signal clients to load and sync
-	for (auto& client : clientList )
-	{
-		sendMsg( client, &unloadMsg, sizeof(unloadMsg) );
-	}
+    hostGameLoaded = false;
+    gameStarted = false;
+    romCrc32 = 0;
+    inputClear();
+    for (auto* peer : clientList) {
+        peer->gameplayActive = false;
+        peer->romMatch = false;
+    }
+    sendRoomStatus();
 }
 //-----------------------------------------------------------------------------
 void NetPlayServer::onStateLoad()
 {
+    if (!gameStarted) return;
 	//printf("New State Loaded!\n");
 	FCEU_WRAPPER_LOCK();
 
@@ -672,14 +610,15 @@ void NetPlayServer::onStateLoad()
 	// New State has been loaded by server, signal clients to load and sync
 	for (auto& client : clientList )
 	{
-		sendRomLoadReq( client );
 		sendStateSyncReq( client );
 	}
+  if(FCEUI_EmulationPaused()) sendPauseAll(); else sendUnpauseAll();
 	FCEU_WRAPPER_UNLOCK();
 }
 //-----------------------------------------------------------------------------
 void NetPlayServer::onNesReset()
 {
+    if (!gameStarted) return;
 	//printf("NES Reset Event!\n");
 	FCEU_WRAPPER_LOCK();
 
@@ -694,14 +633,15 @@ void NetPlayServer::onNesReset()
 	// NES Reset has occurred on server, signal clients sync
 	for (auto& client : clientList )
 	{
-		sendRomLoadReq( client );
 		sendStateSyncReq( client );
 	}
+  if(FCEUI_EmulationPaused()) sendPauseAll(); else sendUnpauseAll();
 	FCEU_WRAPPER_UNLOCK();
 }
 //-----------------------------------------------------------------------------
 void NetPlayServer::onCheatsChanged()
 {
+    if (!gameStarted) return;
 	//printf("NES Cheats Event!\n");
 	if (romCrc32 == 0)
 	{
@@ -723,11 +663,13 @@ void NetPlayServer::onCheatsChanged()
 		//sendRomLoadReq( client );
 		sendStateSyncReq( client );
 	}
+  if(FCEUI_EmulationPaused()) sendPauseAll(); else sendUnpauseAll();
 	FCEU_WRAPPER_UNLOCK();
 }
 //-----------------------------------------------------------------------------
 void NetPlayServer::onPauseToggled( bool isPaused )
 {
+    if (!gameStarted) return;
 	if (isPaused)
 	{
 		sendPauseAll();
@@ -738,16 +680,63 @@ void NetPlayServer::onPauseToggled( bool isPaused )
 	}
 }
 //-----------------------------------------------------------------------------
+bool NetPlayServer::canStartGame() const
+{
+    if (gameStarted || !hostGameLoaded || !GameInfo) return false;
+    bool foundPeer = false;
+    for (auto* peer : clientList) {
+        if (!peer->isAuthenticated() || peer->shouldDestroy()) continue;
+        foundPeer = true;
+        if (!peer->gameLoaded || peer->loadedRomCrc32 != romCrc32) return false;
+    }
+    return foundPeer;
+}
+
+void NetPlayServer::sendRoomStatus()
+{
+    for (auto* peer : clientList) {
+        if (!peer->isAuthenticated() || peer->shouldDestroy()) continue;
+        netPlayRoomStatus message;
+        if (hostGameLoaded) message.flags |= netPlayRoomStatus::HostGameLoaded;
+        if (gameStarted && peer->gameRunning()) message.flags |= netPlayRoomStatus::Playing;
+        message.hostRomCrc32 = romCrc32;
+        sendMsg(peer, &message, sizeof(message), [&] { message.toNetworkByteOrder(); });
+        peer->flushData();
+    }
+    if (consoleWindow) consoleWindow->onNetPlayChange();
+}
+
+bool NetPlayServer::startGame()
+{
+    if (!canStartGame()) {
+        FCEU_DispMessage("Load the same game on both computers before Start Game", 0);
+        return false;
+    }
+    FCEU_WRAPPER_LOCK();
+    gameStarted = true;
+    for (auto* peer : clientList) {
+        if (!peer->isAuthenticated() || peer->shouldDestroy()) continue;
+        peer->gameplayActive = true;
+        peer->romMatch = true;
+    }
+    sendRoomStatus();
+    resyncAllClients();
+    if (FCEUI_EmulationPaused()) sendPauseAll(); else sendUnpauseAll();
+    FCEU_WRAPPER_UNLOCK();
+    return true;
+}
+//-----------------------------------------------------------------------------
 void NetPlayServer::resyncClient( NetPlayClient *client )
 {
-	FCEU_WRAPPER_LOCK();
-	sendRomLoadReq( client );
-	sendStateSyncReq( client );
-	FCEU_WRAPPER_UNLOCK();
+    if (!gameStarted || !client || !client->gameRunning() || !client->romMatch) return;
+    FCEU_WRAPPER_LOCK();
+    sendStateSyncReq(client);
+    FCEU_WRAPPER_UNLOCK();
 }
 //-----------------------------------------------------------------------------
 void NetPlayServer::resyncAllClients()
 {
+    if (!gameStarted) return;
 	FCEU_WRAPPER_LOCK();
 
 	opsCrc32 = 0;
@@ -778,6 +767,11 @@ void NetPlayServer::serverProcessMessage( NetPlayClient *client, void *msgBuf, s
 
 	//printf("Server Received Message: ID: %i   Bytes:%zu\n", msgId, msgSize );
 
+  if(!privateMessageValid(msgBuf, msgSize)) {  client->forceDisconnect(); return; }
+  if(!client->isAuthenticated() && msgId != NETPLAY_AUTH_RESP) return;
+  if(client->isAuthenticated() && msgId == NETPLAY_AUTH_RESP) { client->forceDisconnect(); return; }
+    if ((msgId == NETPLAY_SYNC_STATE_REQ || msgId == NETPLAY_SYNC_STATE_RESP) &&
+        (!gameStarted || !client->gameRunning())) return;
 	switch (msgId)
 	{
 		case NETPLAY_AUTH_RESP:
@@ -785,7 +779,7 @@ void NetPlayServer::serverProcessMessage( NetPlayClient *client, void *msgBuf, s
 			bool authentication_passed = false;
 			netPlayAuthResp *msg = static_cast<netPlayAuthResp*>(msgBuf);
 			msg->toHostByteOrder();
-			printf("Authorize: Player: %i   Passwd: %s\n", msg->playerId, msg->pswd);
+			printf("Authorize: Player: %i (encrypted private room)\n", msg->playerId);
 
 			bool version_chk_ok = true;
 
@@ -813,7 +807,7 @@ void NetPlayServer::serverProcessMessage( NetPlayClient *client, void *msgBuf, s
 			}
 			else
 			{
-				authentication_passed = sessionPasswd.compare(msg->pswd, Qt::CaseSensitive) == 0;
+				authentication_passed = sessionPasswd.compare(QString::fromUtf8(msg->pswd), Qt::CaseSensitive) == 0;
 
 				if (!authentication_passed)
 				{
@@ -830,19 +824,13 @@ void NetPlayServer::serverProcessMessage( NetPlayClient *client, void *msgBuf, s
 			{
 				if ( claimRole(client, msg->playerId) )
 				{
-					client->userName = msg->userName;
-					FCEU_WRAPPER_LOCK();
-					resyncClient(client);
-					client->state = 1;
-					if (FCEUI_EmulationPaused())
-					{
-						sendPauseAll();
-					}
-					else
-					{
-						sendUnpauseAll();
-					}
-					FCEU_WRAPPER_UNLOCK();
+					client->userName = QString::fromUtf8(msg->userName);
+                    client->state = 1;
+                    client->gameplayActive = false;
+                    client->gameLoaded = false; // Wait for the explicit loaded-game status.
+                    client->loadedRomCrc32 = msg->romCrc32;
+                    client->romMatch = false;
+                    sendRoomStatus();
 					FCEU_DispMessage("%s Joined",0, client->userName.toLocal8Bit().constData());
 				}
 				else
@@ -851,8 +839,10 @@ void NetPlayServer::serverProcessMessage( NetPlayClient *client, void *msgBuf, s
 					errorMsg.setFlag(netPlayTextMsgFlags::Disconnect);
 					errorMsg.setFlag(netPlayTextMsgFlags::Error);
 					errorMsg.printf("Player %i role is not available", msg->playerId+1);
+          
 					sendMsg( client, &errorMsg, errorMsg.hdr.msgSize, [&errorMsg]{ errorMsg.toNetworkByteOrder(); } );
 					client->flushData();
+          client->forceDisconnect();
 				}
 			}
 			else
@@ -877,7 +867,24 @@ void NetPlayServer::serverProcessMessage( NetPlayClient *client, void *msgBuf, s
 			client->setPaused( (msg->flags & netPlayClientState::PauseFlag ) ? true : false );
 			//client->setDesync( (msg->flags & netPlayClientState::DesyncFlag) ? true : false );
 
-			client->romMatch = (romCrc32 == msg->romCrc32);
+            client->loadedRomCrc32 = msg->romCrc32;
+            client->gameLoaded = (msg->flags & netPlayClientState::GameLoadedFlag) != 0;
+            client->romMatch = hostGameLoaded && client->gameLoaded && romCrc32 == msg->romCrc32;
+            if (!gameStarted) break;
+            if (!client->romMatch) {
+                if (client->gameplayActive) {
+                    client->gameplayActive = false;
+                    sendRoomStatus();
+                }
+                break;
+            }
+            if (!client->gameplayActive) {
+                client->gameplayActive = true;
+                sendRoomStatus();
+                resyncClient(client);
+                if (FCEUI_EmulationPaused()) sendPause(client); else sendUnpause(client);
+                break;
+            }
 
 			NetPlayFrameData data;
 			if ( (msg->opsFrame == 0) || netPlayFrameData.find( msg->opsFrame, data ) )
@@ -900,6 +907,7 @@ void NetPlayServer::serverProcessMessage( NetPlayClient *client, void *msgBuf, s
 					{
 						client->desyncSinceReset++;
 						client->totalDesyncCount++;
+          
 					}
 					client->desyncCount++;
 
@@ -1113,8 +1121,9 @@ void NetPlayServer::processClientStateLoadRequests(void)
 				FCEU_WRAPPER_LOCK();
 				serverRequestedStateLoad = true;
 				// Clients will be resync'd during this load call.
-				FCEUSS_LoadFP( &em, SSLOADPARAM_NOBACKUP );
+				const bool stateLoaded = FCEUSS_LoadFP( &em, SSLOADPARAM_NOBACKUP );
 				serverRequestedStateLoad = false;
+        if(!stateLoaded) { FCEU_WRAPPER_UNLOCK();  client->forceDisconnect(); break; }
 				FCEU_WRAPPER_UNLOCK();
 			}
 
@@ -1146,6 +1155,7 @@ void NetPlayServer::update(void)
 	}
 
 	uint32_t ctlrData = GetGamepadPressedImmediate();
+
 	localGP[0] = (ctlrData      ) & 0x000000ff;
 	localGP[1] = (ctlrData >>  8) & 0x000000ff;
 	localGP[2] = (ctlrData >> 16) & 0x000000ff;
@@ -1153,7 +1163,7 @@ void NetPlayServer::update(void)
 
 	if ( (role >= NETPLAY_PLAYER1) && (role <= NETPLAY_PLAYER4) )
 	{
-		gpData[role] = localGP[role];
+		gpData[role] = localGP[0];
 	}
 
 	// Input Processing
@@ -1163,7 +1173,7 @@ void NetPlayServer::update(void)
 
 		client->readMessages( serverMessageCallback, client );
 
-		if (client->isAuthenticated())
+		if (client->gameRunning())
 		{
 			if (client->currentFrame < clientMinFrame)
 			{
@@ -1206,6 +1216,12 @@ void NetPlayServer::update(void)
 		}
 	}
 
+    if (!gameStarted) {
+        if (cycleCounter % 20 == 0) sendRoomStatus();
+        for (auto* peer : clientList) peer->flushData();
+        ++cycleCounter;
+        return;
+    }
 	hostRdyFrame = (currFrame >= inputFrameCount);
 
 	shouldRunFrame = (clientMinFrame != 0xFFFFFFFF) && 
@@ -1257,7 +1273,7 @@ void NetPlayServer::update(void)
 
 		for (auto& client : clientList )
 		{
-			if (client->state > 0)
+			if (client->gameRunning())
 			{
 				sendMsg( client, &runFrameReq, sizeof(runFrameReq) );
 			}
@@ -1277,7 +1293,7 @@ void NetPlayServer::update(void)
 
 		for (auto& client : clientList )
 		{
-			if (client->state > 0)
+			if (client->gameRunning())
 			{
 				sendMsg( client, &ping, sizeof(ping) );
 			}
@@ -1481,6 +1497,8 @@ bool NetPlayClient::flushData()
 void NetPlayClient::setSocket(QTcpSocket *s)
 {
 	sock = s;
+  QTimer::singleShot(15000, this, [this]{ if(!isAuthenticated()) {  forceDisconnect(); if(sock) sock->abort(); } });
+	channel.reset(new PrivateChannel(sock, true, NetPlayServer::GetInstance()->sessionPasswd));
 
 	if (sock != nullptr)
 	{
@@ -1539,8 +1557,10 @@ QTcpSocket* NetPlayClient::createSocket(void)
 int NetPlayClient::connectToHost( const QString host, int port )
 {
 	createSocket();
+	channel.reset(new PrivateChannel(sock, false, password));
 
 	sock->connectToHost( host, port );
+  QTimer::singleShot(15000, this, [this]{ if(!isAuthenticated()) { privateRoomError("The private room did not finish connecting. Check the address, port and passphrase."); forceDisconnect(); if(sock) sock->abort(); } });
 
 	//if (sock->waitForConnected(10000))
 	//{
@@ -1567,6 +1587,7 @@ void NetPlayClient::onConnect(void)
 void NetPlayClient::onDisconnect(void)
 {
 	printf("Client Disconnected!!!\n");
+  
 
 	NetPlayServer *server = NetPlayServer::GetInstance();
 
@@ -1591,108 +1612,20 @@ void NetPlayClient::onSocketError(QAbstractSocket::SocketError error)
 	FCEU_DispMessage("Socket Error: %s", 0, errorMsg.toLocal8Bit().constData());
 
 	emit errorOccurred(errorMsg);
+  
+  forceDisconnect();
 }
 //-----------------------------------------------------------------------------
 int NetPlayClient::requestRomLoad( const char *romPathIn )
 {
-	constexpr size_t BufferSize = 32 * 1024;
-	char buf[BufferSize];
-	size_t bytesRead;
-	long fileSize = 0;
-	int userCancel = 0;
-	const int archiveIndex = -1;
-	std::string romPath(romPathIn);
-	netPlayLoadRomReq msg;
-	const char* romextensions[] = { "nes", "fds", "nsf", 0 };
-
-	printf("Prep ROM Load Request: %s \n", romPath.c_str() );
-	FCEUFILE* fp = FCEU_fopen( romPath.c_str(), nullptr, "rb", 0, archiveIndex, romextensions, &userCancel);
-
-	if (fp == nullptr)
-	{
-		return -1;
-	}
-	QFileInfo fi( fp->filename.c_str() );
-	fileSize = fp->size;
-
-	msg.hdr.msgSize += fileSize;
-	msg.fileSize     = fileSize;
-	Strlcpy( msg.fileName, fi.fileName().toLocal8Bit().constData(), sizeof(msg.fileName) );
-
-	printf("Sending ROM Load Request: %s  %lu\n", msg.fileName, fileSize );
-
-	msg.toNetworkByteOrder();
-	sock->write( reinterpret_cast<const char*>(&msg), sizeof(netPlayLoadRomReq) );
-
-	while ( (bytesRead = FCEU_fread( buf, 1, sizeof(buf), fp )) > 0 )
-	{
-		sock->write( buf, bytesRead );
-	}
-	sock->flush();
-
-	FCEU_fclose(fp);
-
-	return 0;
+  privateRoomError("Leave the private room before loading a different game.");
+  return -1;
 }
 //-----------------------------------------------------------------------------
 int NetPlayClient::requestStateLoad(EMUFILE *is)
 {
-	size_t dataSize;
-	char *dataBuf;
-	static constexpr size_t maxBytesPerWrite = 32 * 1024;
-	netPlayLoadStateResp resp;
-
-	dataSize = is->size();
-	resp.hdr.msgSize += dataSize;
-	resp.stateSize    = dataSize;
-
-	if (dataSize == 0)
-	{
-		return -1;
-	}
-
-	dataBuf = static_cast<char*>(::malloc(dataSize));
-
-	if (dataBuf == nullptr)
-	{
-		return -1;
-	}
-	is->fseek( 0, SEEK_SET );
-	size_t readResult = is->fread( dataBuf, dataSize );
-
-	if (readResult != dataSize )
-	{
-		printf("Read Error\n");
-	}
-
-	if (currCartInfo != nullptr)
-	{
-		resp.romCrc32 = romCrc32;
-	}
-	printf("Sending Client ROM Sync Request: %u\n", resp.stateSize);
-
-	resp.toNetworkByteOrder();
-	sock->write( reinterpret_cast<const char*>(&resp), sizeof(netPlayLoadStateResp));
-
-	const char* bufPtr = dataBuf;
-	while (dataSize > 0)
-	{
-		size_t bytesToWrite = dataSize;
-
-		if (bytesToWrite > maxBytesPerWrite)
-		{
-			bytesToWrite = maxBytesPerWrite;
-		}
-		sock->write( bufPtr, bytesToWrite );
-
-		bufPtr += bytesToWrite;
-		dataSize -= bytesToWrite;
-	}
-	sock->flush();
-
-	::free(dataBuf);
-
-	return 0;
+  privateRoomError("Only the host can load a state during a private room session.");
+  return -1;
 }
 //-----------------------------------------------------------------------------
 int NetPlayClient::requestSync(void)
@@ -1700,7 +1633,7 @@ int NetPlayClient::requestSync(void)
 	netPlayMsgHdr hdr(NETPLAY_SYNC_STATE_REQ);
 
 	hdr.toNetworkByteOrder();
-	sock->write( reinterpret_cast<const char*>(&hdr), sizeof(netPlayMsgHdr));
+	sendData( reinterpret_cast<const char*>(&hdr), sizeof(netPlayMsgHdr));
 	return 0;
 }
 //-----------------------------------------------------------------------------
@@ -1754,13 +1687,14 @@ void NetPlayClient::update(void)
 	if (_connected)
 	{
 		uint32_t ctlrData = GetGamepadPressedImmediate();
+
 		uint32_t currFrame = static_cast<uint32_t>(currFrameCounter);
 
 		NetPlayFrameData lastFrameData;
 		netPlayFrameData.getLast( lastFrameData );
 
 		netPlayClientState  statusMsg;
-		statusMsg.flags     = 0;
+		statusMsg.flags     = GameInfo ? netPlayClientState::GameLoadedFlag : 0;
 		if (FCEUI_EmulationPaused())
 		{
 			statusMsg.flags |= netPlayClientState::PauseFlag;
@@ -1780,8 +1714,9 @@ void NetPlayClient::update(void)
 		statusMsg.ctrlState[2] = (ctlrData >> 16) & 0x000000ff;
 		statusMsg.ctrlState[3] = (ctlrData >> 24) & 0x000000ff;
 
+		if(role >= NETPLAY_PLAYER1 && role <= NETPLAY_PLAYER4) statusMsg.ctrlState[role] = ctlrData & 0xff;
 		statusMsg.toNetworkByteOrder();
-		sock->write( reinterpret_cast<const char*>(&statusMsg), sizeof(statusMsg) );
+		sendData( reinterpret_cast<const char*>(&statusMsg), sizeof(statusMsg) );
 
 		flushData();
 	}
@@ -1796,6 +1731,13 @@ int NetPlayClient::readMessages( void (*msgCallback)( void *userData, void *msgB
 		printf("Read Message is Processing in callstack, don't allow re-entrantancy.\n");
 		return 0;
 	}
+	if(!channel || needsDestroy) return 0;
+	channel->pump();
+	if(channel->failed()) {
+		privateRoomError(channel->error);
+		printf("Private room: %s\n", channel->error.toUtf8().constData());
+		forceDisconnect(); return 0;
+	}
 	readMessageProcessing = true;
 
 	if (sock)
@@ -1805,7 +1747,7 @@ int NetPlayClient::readMessages( void (*msgCallback)( void *userData, void *msgB
 		constexpr int netPlayMsgHdrSize = sizeof(netPlayMsgHdr);
 		long int ts = 0;
 
-		int bytesAvailable = sock->bytesAvailable();
+		int bytesAvailable = channel->bytesAvailable();
 		readReq = bytesAvailable > 0;
 
 		if (debugLog != nullptr)
@@ -1821,7 +1763,7 @@ int NetPlayClient::readMessages( void (*msgCallback)( void *userData, void *msgB
 
 			if (recvMsgBytesLeft > 0)
 			{
-				bytesAvailable = sock->bytesAvailable();
+				bytesAvailable = channel->bytesAvailable();
 				readReq = (bytesAvailable > 0);
 
 				if (readReq)
@@ -1829,7 +1771,7 @@ int NetPlayClient::readMessages( void (*msgCallback)( void *userData, void *msgB
 					int dataRead;
 					size_t readSize = recvMsgBytesLeft;
 
-					dataRead = sock->read( &recvMsgBuf[recvMsgByteIndex], readSize );
+					dataRead = channel->read( &recvMsgBuf[recvMsgByteIndex], readSize );
 
 					if (dataRead > 0)
 					{
@@ -1845,7 +1787,7 @@ int NetPlayClient::readMessages( void (*msgCallback)( void *userData, void *msgB
 
 					if (recvMsgBytesLeft > 0)
 					{
-						bytesAvailable = sock->bytesAvailable();
+						bytesAvailable = channel->bytesAvailable();
 						readReq = (bytesAvailable > 0);
 					}
 					else
@@ -1856,20 +1798,21 @@ int NetPlayClient::readMessages( void (*msgCallback)( void *userData, void *msgB
 							debugLog->write( logMsg.c_str(), logMsg.size() );
 						}
 						msgCallback( userData, recvMsgBuf, recvMsgSize );
-						bytesAvailable = sock->bytesAvailable();
+						bytesAvailable = channel->bytesAvailable();
 						readReq = (bytesAvailable > 0);
 					}
 				}
 			}
 			else if (bytesAvailable >= netPlayMsgHdrSize)
 			{
-				sock->read( recvMsgBuf, netPlayMsgHdrSize );
+				channel->read( recvMsgBuf, netPlayMsgHdrSize );
 
 				hdr = (netPlayMsgHdr*)recvMsgBuf;
 
 				recvMsgId   = netPlayByteSwap(hdr->msgId);
-				recvMsgSize = netPlayByteSwap(hdr->msgSize) - sizeof(netPlayMsgHdr);
-				recvMsgBytesLeft = recvMsgSize;
+				recvMsgSize = netPlayByteSwap(hdr->msgSize);
+        if(recvMsgSize < sizeof(netPlayMsgHdr) || recvMsgSize > recvMsgBufSize) {  readMessageProcessing = false; forceDisconnect(); return -1; }
+				recvMsgBytesLeft = recvMsgSize - sizeof(netPlayMsgHdr);
 
 				if ( (netPlayByteSwap(hdr->magic[0]) != NETPLAY_MAGIC_NUMBER) || 
 				     (netPlayByteSwap(hdr->magic[1]) != NETPLAY_MAGIC_NUMBER) )
@@ -1899,7 +1842,7 @@ int NetPlayClient::readMessages( void (*msgCallback)( void *userData, void *msgB
 				{
 					msgCallback( userData, recvMsgBuf, recvMsgSize );
 				}
-				bytesAvailable = sock->bytesAvailable();
+				bytesAvailable = channel->bytesAvailable();
 				readReq = (bytesAvailable > 0);
 			}
 			else
@@ -1919,8 +1862,22 @@ void NetPlayClient::clientProcessMessage( void *msgBuf, size_t msgSize )
 
 	const uint32_t msgId = netPlayByteSwap(hdr->msgId);
 
+  if(!privateMessageValid(msgBuf, msgSize)) { privateRoomError("Invalid private room message."); forceDisconnect(); return; }
 	switch (msgId)
 	{
+        case NETPLAY_ROOM_STATUS:
+        {
+            auto* room = static_cast<netPlayRoomStatus*>(msgBuf);
+            room->toHostByteOrder();
+            const bool wasPlaying = gameRunning();
+            state = 1;
+            gameplayActive = (room->flags & netPlayRoomStatus::Playing) != 0;
+            if (wasPlaying && !gameplayActive) inputClear();
+            if (!gameplayActive)
+                FCEU_DispMessage("Lobby connected: load the same game, then host selects Start Game", 0);
+            break;
+        }
+
 		case NETPLAY_INFO_MSG:
 		{
 			auto *msg = static_cast<netPlayTextMsg<256>*>(msgBuf);
@@ -1940,6 +1897,8 @@ void NetPlayClient::clientProcessMessage( void *msgBuf, size_t msgSize )
 			msg->toHostByteOrder();
 			FCEU_printf("NetPlay Error: %s\n", msg->getBuffer());
 
+      
+			{
 			numMsgBoxObjs++;
 			QString msgBoxTxt  = tr("Host has replied with an error:\n\n");
 	       		msgBoxTxt += tr(msg->getBuffer());
@@ -1949,6 +1908,7 @@ void NetPlayClient::clientProcessMessage( void *msgBuf, size_t msgSize )
 			connect( msgBox, &QMessageBox::finished, this, [this, msgBox](){ msgBox->deleteLater(); } );
 			connect( msgBox, SIGNAL(destroyed(QObject*)), this, SLOT(onMessageBoxDestroy(QObject*)));
 			msgBox->show();
+      }
 
 			if (msg->isFlagSet(netPlayTextMsgFlags::Disconnect))
 			{
@@ -1961,43 +1921,18 @@ void NetPlayClient::clientProcessMessage( void *msgBuf, size_t msgSize )
 		{
 			netPlayAuthResp msg;
 			msg.playerId = role;
+      msg.romCrc32 = romCrc32;
 			Strlcpy( msg.userName, userName.toLocal8Bit().constData(), sizeof(msg.userName));
-			Strlcpy( msg.pswd, password.toLocal8Bit().constData(), sizeof(msg.pswd) );
+			Strlcpy( msg.pswd, password.toUtf8().constData(), sizeof(msg.pswd) );
 
 			FCEU_printf("Authentication Request Received\n");
 			msg.toNetworkByteOrder();
-			sock->write( (const char*)&msg, sizeof(netPlayAuthResp) );
+			sendData( (const char*)&msg, sizeof(netPlayAuthResp) );
 		}
 		break;
-		case NETPLAY_LOAD_ROM_REQ:
-		{
-			netPlayLoadRomReq *msg = static_cast<netPlayLoadRomReq*>(msgBuf);
-			msg->toHostByteOrder();
-			const char *romData = &static_cast<const char*>(msgBuf)[ sizeof(netPlayLoadRomReq) ];
-
-			QFileInfo fileInfo = QFileInfo(msg->fileName);
-			QString tempPath = consoleWindow->getTempDir() + QString("/") + fileInfo.fileName();
-			FCEU_printf("Load ROM Request Received: %s\n", fileInfo.fileName().toLocal8Bit().constData());
-
-			QFile tmpFile( tempPath );
-			//tmpFile.setFileTemplate(QDir::tempPath() + QString("/tmpRom_XXXXXX.nes"));
-			tmpFile.open(QIODevice::ReadWrite);
-			QString filepath = tmpFile.fileName();
-			printf("Dumping Temp Rom to: %s\n", tmpFile.fileName().toLocal8Bit().constData());
-			tmpFile.write( romData, msgSize );
-			tmpFile.close();
-
-			FCEU_WRAPPER_LOCK();
-			fceuWrapperSetArchiveFileLoadIndex( msg->archiveIndex );
-			LoadGame( filepath.toLocal8Bit().constData(), true, true );
-			fceuWrapperClearArchiveFileLoadIndex();
-
-			opsCrc32 = 0;
-			netPlayFrameData.reset();
-			inputClear();
-			FCEU_WRAPPER_UNLOCK();
-		}
-		break;
+    case NETPLAY_LOAD_ROM_REQ:
+      privateRoomError("Private rooms do not transfer game files. Load the same game locally and join again.");
+      forceDisconnect(); break;
 		case NETPLAY_UNLOAD_ROM_REQ:
 		{
 			FCEU_WRAPPER_LOCK();
@@ -2007,10 +1942,12 @@ void NetPlayClient::clientProcessMessage( void *msgBuf, size_t msgSize )
 		break;
 		case NETPLAY_SYNC_STATE_RESP:
 		{
+            if (!gameRunning() || !GameInfo) { forceDisconnect(); break; }
 			netPlayLoadStateResp* msg = static_cast<netPlayLoadStateResp*>(msgBuf);
 			msg->toHostByteOrder();
 
-			const bool romMatch = (msg->romCrc32 = romCrc32);
+			const bool romMatch = (msg->romCrc32 == romCrc32);
+			if(!romMatch) { privateRoomError("The host state belongs to a different game."); forceDisconnect(); break; }
 			char *stateData = msg->stateDataBuf();
 			const uint32_t stateDataSize = msg->stateDataSize();
 
@@ -2025,8 +1962,12 @@ void NetPlayClient::clientProcessMessage( void *msgBuf, size_t msgSize )
 			if (dataValid)
 			{
 				serverRequestedStateLoad = true;
-				FCEUSS_LoadFP( &em, SSLOADPARAM_NOBACKUP );
+				const bool stateLoaded = FCEUSS_LoadFP( &em, SSLOADPARAM_NOBACKUP );
 				serverRequestedStateLoad = false;
+				if(!stateLoaded) { FCEU_WRAPPER_UNLOCK(); privateRoomError("The private room starting state could not be loaded."); forceDisconnect(); break; }
+				state = 1;
+				this->romMatch = true;
+				
 
 				opsCrc32 = msg->opsCrc32;
 				netPlayFrameData.reset();
@@ -2084,6 +2025,7 @@ void NetPlayClient::clientProcessMessage( void *msgBuf, size_t msgSize )
 		break;
 		case NETPLAY_RUN_FRAME_REQ:
 		{
+            if (!gameRunning()) break;
 			NetPlayFrameInput  inputFrame;
 			netPlayRunFrameReq *msg = static_cast<netPlayRunFrameReq*>(msgBuf);
 			msg->toHostByteOrder();
@@ -2118,7 +2060,7 @@ void NetPlayClient::clientProcessMessage( void *msgBuf, size_t msgSize )
 
 			pong.hostTimeStamp = ping->hostTimeStamp;
 			pong.toNetworkByteOrder();
-			sock->write( (const char*)&pong, sizeof(netPlayPingResp) );
+			sendData( (const char*)&pong, sizeof(netPlayPingResp) );
 		}
 		break;
 		case NETPLAY_CLIENT_PAUSE_REQ:
@@ -2185,7 +2127,7 @@ NetPlayHostDialog::NetPlayHostDialog(QWidget *parent)
 
 	instance = this;
 
-	setWindowTitle("NetPlay Host Game");
+	setWindowTitle("fceuX - Host Private Room");
 
 	mainLayout = new QVBoxLayout();
 	networkGroupBox = new QGroupBox(tr("Network Setup"));
@@ -2204,7 +2146,7 @@ NetPlayHostDialog::NetPlayHostDialog(QWidget *parent)
 	grid->addWidget( lbl, 0, 0 );
 
 	sessionNameEntry = new QLineEdit();
-	sessionNameEntry->setText("My Game");
+	sessionNameEntry->setText("Private Room");
 	grid->addWidget( sessionNameEntry, 0, 1 );
 
 	lbl = new QLabel( tr("Port:") );
@@ -2213,7 +2155,7 @@ NetPlayHostDialog::NetPlayHostDialog(QWidget *parent)
 	int netPort = NetPlayServer::DefaultPort;
 	g_config->getOption("SDL.NetworkPort", &netPort);
 	portEntry = new QSpinBox();
-	portEntry->setRange(0,65535);
+	portEntry->setRange(1,65535);
 	portEntry->setValue(netPort);
 	grid->addWidget( portEntry, 1, 1 );
 
@@ -2229,15 +2171,22 @@ NetPlayHostDialog::NetPlayHostDialog(QWidget *parent)
 	playerRoleBox->setCurrentIndex(1);
 	grid->addWidget( playerRoleBox, 2, 1 );
 
-	passwordRequiredCBox = new QCheckBox(tr("Password Required"));
+	passwordRequiredCBox = new QCheckBox(tr("Private Room - Passphrase Required"));
+	passwordRequiredCBox->setChecked(true);
+	passwordRequiredCBox->setEnabled(false);
 	grid->addWidget( passwordRequiredCBox, 3, 0, 1, 2 );
 
-	lbl = new QLabel( tr("Password:") );
+	lbl = new QLabel( tr("Passphrase:") );
 	grid->addWidget( lbl, 4, 0 );
 
 	passwordEntry = new QLineEdit();
 	grid->addWidget( passwordEntry, 4, 1 );
-	passwordEntry->setEnabled( passwordRequiredCBox->isChecked() );
+	passwordEntry->setMaxLength(63);
+	passwordEntry->setText(PrivateChannel::generatePassphrase());
+	passwordEntry->setToolTip(tr("Share this passphrase and your host address with the other player. The room is encrypted and is not publicly listed."));
+	auto* generate = new QPushButton(tr("New Passphrase"));
+	connect(generate, &QPushButton::clicked, this, [this] { passwordEntry->setText(PrivateChannel::generatePassphrase()); });
+	grid->addWidget(generate, 5, 1);
 
 	// Misc Settings 
 	grid = new QGridLayout();
@@ -2246,27 +2195,30 @@ NetPlayHostDialog::NetPlayHostDialog(QWidget *parent)
 	lbl = new QLabel( tr("Max Frame Lead:") );
 	frameLeadSpinBox = new QSpinBox();
 	frameLeadSpinBox->setRange(5,60);
-	frameLeadSpinBox->setValue(30);
+	frameLeadSpinBox->setValue(8);
 	grid->addWidget( lbl, 0, 0, 1, 1 );
 	grid->addWidget( frameLeadSpinBox, 0, 1, 1, 1 );
 
-	bool enforceAppVersionChk = false;
+	bool enforceAppVersionChk = true;
 	enforceAppVersionChkCBox = new QCheckBox(tr("Enforce Client Versions Match"));
 	grid->addWidget( enforceAppVersionChkCBox, 1, 0, 1, 2 );
 	g_config->getOption("SDL.NetPlayHostEnforceAppVersionChk", &enforceAppVersionChk);
-	enforceAppVersionChkCBox->setChecked(enforceAppVersionChk);
+	enforceAppVersionChkCBox->setChecked(true);
+	enforceAppVersionChkCBox->setEnabled(false);
 
 	bool romLoadReqEna = false;
 	allowClientRomReqCBox = new QCheckBox(tr("Allow Client ROM Load Requests"));
 	grid->addWidget( allowClientRomReqCBox, 2, 0, 1, 2 );
 	g_config->getOption("SDL.NetPlayHostAllowClientRomLoadReq", &romLoadReqEna);
-	allowClientRomReqCBox->setChecked(romLoadReqEna);
+	allowClientRomReqCBox->setChecked(false);
+  allowClientRomReqCBox->setEnabled(false);
 
 	bool stateLoadReqEna = false;
 	allowClientStateReqCBox = new QCheckBox(tr("Allow Client State Load Requests"));
 	grid->addWidget( allowClientStateReqCBox, 3, 0, 1, 2 );
 	g_config->getOption("SDL.NetPlayHostAllowClientStateLoadReq", &stateLoadReqEna);
-	allowClientStateReqCBox->setChecked(stateLoadReqEna);
+	allowClientStateReqCBox->setChecked(false);
+  allowClientStateReqCBox->setEnabled(false);
 
 	debugModeCBox = new QCheckBox(tr("Debug Network Messaging"));
 	grid->addWidget( debugModeCBox, 4, 0, 1, 2 );
@@ -2290,6 +2242,14 @@ NetPlayHostDialog::NetPlayHostDialog(QWidget *parent)
 	hbox->addWidget( startButton, 1 );
 	mainLayout->addLayout( hbox );
 
+    QStringList addresses;
+    for (const auto& address : QNetworkInterface::allAddresses()) {
+        if (address.protocol() == QAbstractSocket::IPv4Protocol && !address.isLoopback())
+            addresses.append(address.toString());
+    }
+    auto* addressLabel = new QLabel(tr("Host IP: %1").arg(addresses.join(", ")));
+    addressLabel->setWordWrap(true);
+    mainLayout->addWidget(addressLabel);
 	setLayout(mainLayout);
 }
 //----------------------------------------------------------------------------
@@ -2339,6 +2299,7 @@ void NetPlayHostDialog::enforceAppVersionChkChanged(int state)
 //-----------------------------------------------------------------------------
 void NetPlayHostDialog::onStartClicked(void)
 {
+	if(passwordEntry->text().isEmpty() || passwordEntry->text().toUtf8().size() > 63) { QMessageBox::warning(this, tr("Passphrase Required"), tr("Enter a passphrase of 1 to 63 UTF-8 bytes.")); return; }
 	NetPlayServer *server = NetPlayServer::GetInstance();
 
 	if (server != nullptr)
@@ -2402,22 +2363,23 @@ NetPlayJoinDialog::NetPlayJoinDialog(QWidget *parent)
 
 	instance = this;
 
-	setWindowTitle("NetPlay Join Game");
+	setWindowTitle("fceuX - Join Private Room");
 
 	mainLayout = new QVBoxLayout();
 	grid = new QGridLayout();
 
-	lbl = new QLabel( tr("Host:") );
+	lbl = new QLabel( tr("Host IP address:") );
 	grid->addWidget( lbl, 0, 0 );
 
-	QString hostAddress = "localhost";
-	g_config->getOption("SDL.NetworkIP", &hostAddress);
+	QString hostAddress;
+	g_config->getOption("SDL.PrivateRoomHostIP", &hostAddress);
 	if (hostAddress.isEmpty())
 	{
-		hostAddress = "localhost";
+		hostAddress.clear();
 	}
 	hostEntry = new QLineEdit();
 	hostEntry->setText(hostAddress);
+    hostEntry->setPlaceholderText(tr("e.g. 192.168.1.10"));
 	grid->addWidget( hostEntry, 0, 1 );
 
 	lbl = new QLabel( tr("Port:") );
@@ -2426,7 +2388,7 @@ NetPlayJoinDialog::NetPlayJoinDialog(QWidget *parent)
 	int netPort = NetPlayServer::DefaultPort;
 	g_config->getOption("SDL.NetworkPort", &netPort);
 	portEntry = new QSpinBox();
-	portEntry->setRange(0,65535);
+	portEntry->setRange(1,65535);
 	portEntry->setValue(netPort);
 	grid->addWidget( portEntry, 1, 1 );
 
@@ -2445,20 +2407,20 @@ NetPlayJoinDialog::NetPlayJoinDialog(QWidget *parent)
 	lbl = new QLabel( tr("User:") );
 	grid->addWidget( lbl, 3, 0 );
 
-	QString name;
-	g_config->getOption("SDL.NetworkUsername", &name);
+	const QString name = "Player 2";
 
 	userNameEntry = new QLineEdit();
 	userNameEntry->setMaxLength(63);
 	userNameEntry->setText(name);
 	grid->addWidget( userNameEntry, 3, 1 );
 
-	lbl = new QLabel( tr("Password:") );
+	lbl = new QLabel( tr("Passphrase:") );
 	grid->addWidget( lbl, 4, 0 );
 
 	passwordEntry = new QLineEdit();
-	passwordEntry->setMaxLength(64);
-	passwordEntry->setEnabled(false);
+	passwordEntry->setMaxLength(63);
+	passwordEntry->setEchoMode(QLineEdit::PasswordEchoOnEdit);
+	passwordEntry->setPlaceholderText(tr("Passphrase shared by the host"));
 	grid->addWidget( passwordEntry, 4, 1 );
 
 	mainLayout->addLayout(grid);
@@ -2503,6 +2465,7 @@ void NetPlayJoinDialog::closeWindow(void)
 //----------------------------------------------------------------------------
 void NetPlayJoinDialog::onJoinClicked(void)
 {
+	if(passwordEntry->text().isEmpty() || passwordEntry->text().toUtf8().size() > 63) { QMessageBox::warning(this, tr("Passphrase Required"), tr("Enter the host passphrase (1 to 63 UTF-8 bytes).")); return; }
 	NetPlayClient *client = NetPlayClient::GetInstance();
 
 	if (client != nullptr)
@@ -2515,10 +2478,16 @@ void NetPlayJoinDialog::onJoinClicked(void)
 	const int netPort = portEntry->value();
 	client = NetPlayClient::GetInstance();
 	client->role = playerRoleBox->currentData().toInt();
-	client->userName = userNameEntry->text();
+	client->userName = userNameEntry->text().trimmed();
+    if (client->userName.isEmpty()) client->userName = "Player 2";
 	client->password = passwordEntry->text();
 
-	QString hostAddress = hostEntry->text();
+	QString hostAddress = hostEntry->text().trimmed();
+    if (hostAddress.isEmpty()) {
+        privateRoomError(tr("Enter the host IP address."));
+        NetPlayClient::Destroy();
+        return;
+    }
 
 	connect(client, SIGNAL(connected(void))   , this, SLOT(onConnect(void)));
 	connect(client, SIGNAL(errorOccurred(const QString&)), this, SLOT(onSocketError(const QString&)));
@@ -2527,7 +2496,7 @@ void NetPlayJoinDialog::onJoinClicked(void)
 	{
 		FCEU_DispMessage("Host connect failed",0);
 	}
-	g_config->setOption("SDL.NetworkIP", hostAddress);
+	g_config->setOption("SDL.PrivateRoomHostIP", hostAddress);
 	g_config->setOption("SDL.NetworkPort", netPort);
 
 }
@@ -2587,7 +2556,14 @@ NetPlayClientStatusDialog::NetPlayClientStatusDialog(QWidget *parent)
 	hbox = new QHBoxLayout();
 	mainLayout->addLayout(hbox);
 
-	closeButton = new QPushButton( tr("Close") );
+    auto* roomButton = new QPushButton(tr("Leave Room"));
+    roomButton->setObjectName("closePrivateRoomButton");
+    connect(roomButton, &QPushButton::clicked, this, [this] {
+        NetPlayCloseSession();
+        closeWindow();
+    });
+    mainLayout->addWidget(roomButton);
+	closeButton = new QPushButton( tr("Hide") );
 	closeButton->setIcon(style()->standardIcon(QStyle::SP_DialogCloseButton));
 	connect(closeButton, SIGNAL(clicked(void)), this, SLOT(closeWindow(void)));
 
@@ -2631,6 +2607,8 @@ void NetPlayClientStatusDialog::closeWindow(void)
 //----------------------------------------------------------------------------
 void NetPlayClientStatusDialog::updatePeriodic()
 {
+    auto* activeClient = NetPlayClient::GetInstance();
+    requestResyncButton->setEnabled(activeClient && activeClient->gameRunning());
 	updateStatusDisplay();
 }
 //----------------------------------------------------------------------------
@@ -2724,7 +2702,22 @@ NetPlayHostStatusDialog::NetPlayHostStatusDialog(QWidget *parent)
 	clientTree->setHeaderItem( item );
 	clientTree->setContextMenuPolicy(Qt::CustomContextMenu);
 
-	closeButton = new QPushButton( tr("Close") );
+    auto* roomButton = new QPushButton(tr("Close Room"));
+    roomButton->setObjectName("closePrivateRoomButton");
+    connect(roomButton, &QPushButton::clicked, this, [this] {
+        NetPlayCloseSession();
+        closeWindow();
+    });
+    mainLayout->addWidget(roomButton);
+    startGameButton = new QPushButton(tr("Start Game"));
+    startGameButton->setObjectName("startPrivateGameButton");
+    startGameButton->setEnabled(NetPlayServer::GetInstance()->canStartGame());
+    connect(startGameButton, &QPushButton::clicked, this, [] {
+        if (auto* server = NetPlayServer::GetInstance()) server->startGame();
+    });
+    mainLayout->addWidget(startGameButton);
+    mainLayout->addWidget(new QLabel(tr("Connect by IP, load the same game on each computer, then select Start Game.")));
+	closeButton = new QPushButton( tr("Hide") );
 	closeButton->setIcon(style()->standardIcon(QStyle::SP_DialogCloseButton));
 	connect(closeButton, SIGNAL(clicked(void)), this, SLOT(closeWindow(void)));
 
@@ -2941,6 +2934,8 @@ void NetPlayClientTreeItem::updateData()
 //----------------------------------------------------------------------------
 void NetPlayHostStatusDialog::updatePeriodic()
 {
+    auto* activeServer = NetPlayServer::GetInstance();
+    startGameButton->setEnabled(activeServer && activeServer->canStartGame());
 	for (int i=0; i<clientTree->topLevelItemCount(); i++)
 	{
 		NetPlayClientTreeItem *item = static_cast<NetPlayClientTreeItem*>( clientTree->topLevelItem(i) );
@@ -3246,7 +3241,6 @@ void NetPlayOnFrameBegin()
 	data.ramCrc32 = netPlayCalcRamChkSum();
 
 	netPlayFrameData.push( data );
-
 	//printf("Frame: %u   Ops:%08X  Ram:%08X\n", data.frameNum, data.opsCrc32, data.ramCrc32 );
 }
 //----------------------------------------------------------------------------

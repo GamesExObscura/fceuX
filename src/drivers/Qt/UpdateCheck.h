@@ -23,7 +23,7 @@
 #pragma comment(lib, "winhttp.lib")
 
 // This fork's own version, shown by -v and compared with the newest release.
-#define FCEUX_FORK_VERSION "1.0.1"
+#define FCEUX_FORK_VERSION "1.2.0"
 
 namespace fceuxUpdate
 {

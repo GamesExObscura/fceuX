@@ -10,6 +10,8 @@ fceuX is a Windows fork of [FCEUX](https://github.com/TASEmulators/fceux) with M
 
 ## Features
 
+* Encrypted private rooms with IP host/join, a pre-game lobby, shared passphrases, matching-game start, and explicit room closure. See [PRIVATE-NETPLAY.md](PRIVATE-NETPLAY.md).
+
 * Interactive R.O.B. peripheral viewer for Gyromite and Stack-Up.
 * Two color-coded gyros with 60-second spin timers, wobble indicators, and automatic holder resets.
 * B hotkey to toggle the R.O.B. viewer.
